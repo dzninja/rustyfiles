@@ -57,6 +57,12 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The first `name.<ext>` (extensions tried in the order given) in [`search_dirs`]: never the current folder, so a `code.cmd`
+/// planted in a downloaded repository is not what a bare `code` starts.
+pub fn find_on_path(name: &str, exts: &[&str]) -> Option<PathBuf> {
+    search_dirs().into_iter().find_map(|d| exts.iter().map(|e| d.join(format!("{name}.{e}"))).find(|p| is_program_file(p)))
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
 }

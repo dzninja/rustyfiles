@@ -5910,8 +5910,13 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
             // "automatic": the first of the editors we know that is installed (`rf_win::editors`; looked for here, on this thread)
             match rf_win::editors::installed().first() {
                 Some(editor) => std::process::Command::new(&editor.exe).arg(&dir).spawn(),
-                // none of them: `code` on the PATH, as it always was (a .cmd launcher: through cmd, without a console window)
-                None => std::process::Command::new("cmd").args(["/c", "code", "."]).current_dir(&dir).creation_flags(CREATE_NO_WINDOW).spawn(),
+                // none of them: `code` on the PATH, as it always was (a .cmd launcher, without a console window). Looked up in
+                // the system folders and PATH only: `cmd /c code` in the folder itself ran a `code.cmd` the folder held first,
+                // and the folder is the repository being looked at.
+                None => match rf_win::runcmd::find_on_path("code", &["cmd", "exe", "bat"]) {
+                    Some(code) => std::process::Command::new(code).arg(&dir).creation_flags(CREATE_NO_WINDOW).spawn(),
+                    None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no known editor and no `code` on the PATH")),
+                },
             }
         } else {
             std::process::Command::new(&ide).arg(&dir).spawn()
