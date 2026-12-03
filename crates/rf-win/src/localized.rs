@@ -128,23 +128,70 @@ fn resource_name(ini: &str) -> Option<String> {
 }
 
 /// "@%SystemRoot%\system32\shell32.dll,-21813" → the string in the user's UI language; a
-/// plain value is used as is.
+/// plain value is used as is, without bidi controls (a folder's shown name must not reorder itself into another).
+///
+/// The indirect string comes from a `desktop.ini`, a file anyone can put in a folder (an archive, a mounted ISO, a USB stick),
+/// and `SHLoadIndirectString` opens the file it names: `@\\host\share\x.dll,-1` would make merely LISTING the parent folder
+/// sign in to that host over SMB with the user's NTLM hash. Only files on this computer are opened ([`local_resource`]).
 fn resolve(res: &str) -> Option<Arc<str>> {
     if !res.starts_with('@') {
-        return Some(res.into());
+        return Some(without_bidi_controls(res).into());
     }
     if let Some(hit) = by_resource().lock().ok()?.get(res) {
         return hit.clone();
     }
-    let got = unsafe {
-        let input = wide(expand_env(res));
-        let mut out = vec![0u16; 512];
-        SHLoadIndirectString(PCWSTR(input.as_ptr()), &mut out, None).ok().map(|_| from_wide(&out)).filter(|s| !s.is_empty()).map(Arc::<str>::from)
+    let expanded = expand_env(res);
+    let got = if local_resource(&expanded) {
+        unsafe {
+            let input = wide(expanded);
+            let mut out = vec![0u16; 512];
+            SHLoadIndirectString(PCWSTR(input.as_ptr()), &mut out, None).ok().map(|_| from_wide(&out)).filter(|s| !s.is_empty()).map(Arc::<str>::from)
+        }
+    } else {
+        None
     };
     if let Ok(mut c) = by_resource().lock() {
         c.insert(res.to_string(), got.clone());
     }
     got
+}
+
+/// The file an indirect string (already expanded) loads its text from: `@<file>,-<id>`, `@<file>,-<id>;v2`, or a package's
+/// `@{<file>?ms-resource://…}`.
+fn resource_file(res: &str) -> &str {
+    let body = res.strip_prefix('@').unwrap_or(res);
+    let body = body.strip_prefix('{').unwrap_or(body);
+    // (the `?` of a `\\?\` path prefix is not the `?` before a package's resource URI)
+    let skip = if body.starts_with(r"\\?\") { 4 } else { 0 };
+    let end = body[skip..].find([',', '?', ';', '}']).map_or(body.len(), |i| i + skip);
+    body[..end].trim()
+}
+
+/// Whether the file of an expanded indirect string may be opened: a bare module name (`shell32.dll`, found by the loader in
+/// System32), or a path from a drive letter (`C:\…`, `\\?\C:\…`) on a drive that is not a network drive. Anything else
+/// is refused: `\\host\share`, `\\?\UNC\…`, `\\?\GLOBALROOT\Device\Mup\…`, `//host`, URLs, WebDAV, relative paths.
+/// The drive's type is asked of the system without any network I/O.
+fn local_resource(expanded: &str) -> bool {
+    let file = resource_file(expanded);
+    if file.is_empty() {
+        return false;
+    }
+    if !file.contains(['\\', '/', ':']) {
+        return true;
+    }
+    let rest = file.strip_prefix(r"\\?\").unwrap_or(file);
+    let from_drive = matches!(rest.as_bytes(), [l, b':', b'\\' | b'/', ..] if l.is_ascii_alphabetic());
+    from_drive && !is_network(Path::new(rest))
+}
+
+/// Unicode bidi embedding, override, isolate and mark characters: they reorder how the text around them is drawn
+/// (`x\u{202E}gpj.exe` reads as `xexe.jpg`). Legitimate names never need them.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+fn without_bidi_controls(s: &str) -> String {
+    s.chars().filter(|c| !is_bidi_control(*c)).collect()
 }
 
 /// `%Name%` → the environment variable's value (unknown names stay as written).
@@ -180,6 +227,42 @@ pub fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only resources on this computer are opened: never a share, a device path to one, a URL or a relative path.
+    #[test]
+    fn only_local_resource_files_are_opened() {
+        for yes in [
+            r"@C:\Windows\system32\shell32.dll,-21813",
+            r"@shell32.dll,-21813",
+            r"@C:\Windows\system32\shell32.dll,-21813;v2",
+            r"@{C:\Program Files\WindowsApps\A_1.0_x64__8w\resources.pri? ms-resource://A/Files/x}",
+            r"@\\?\C:\Windows\system32\shell32.dll,-1",
+        ] {
+            assert!(local_resource(yes), "{yes}");
+        }
+        for no in [
+            r"@\\evil\s\x.dll,-1",
+            r"@\\evil@SSL\DavWWWRoot\x.dll,-1",
+            r"@\\?\UNC\evil\s\x.dll,-1",
+            r"@\\?\GLOBALROOT\Device\Mup\evil\s\x.dll,-1",
+            r"@\\.\UNC\evil\s\x.dll,-1",
+            r"@//evil/s/x.dll,-1",
+            r"@{\\evil\s\resources.pri?ms-resource://x}",
+            r"@https://evil.test/x.dll,-1",
+            r"@sub\x.dll,-1",
+            r"@..\x.dll,-1",
+            r"@,-1",
+        ] {
+            assert!(!local_resource(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn plain_names_lose_their_bidi_controls() {
+        assert_eq!(resolve("Rapor\u{202E}gpj.exe").as_deref(), Some("Raporgpj.exe"));
+        assert_eq!(resolve("\u{2067}Belgeler\u{2069}").as_deref(), Some("Belgeler"));
+        assert_eq!(resolve("İndirilenler").as_deref(), Some("İndirilenler"));
+    }
 
     #[test]
     fn parses_ini() {
