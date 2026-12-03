@@ -5,14 +5,26 @@ use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub fn display_text(text: &str) -> String {
-    if text.starts_with('\u{2067}') && text.ends_with('\u{2069}') {
-        return text.to_owned();
+    // already ours: an earlier call wrapped a clean right-to-left name in an isolate
+    if let Some(inner) = text.strip_prefix('\u{2067}').and_then(|t| t.strip_suffix('\u{2069}')) {
+        if !inner.chars().any(reorders) && first_strong_is_rtl(inner) {
+            return text.to_owned();
+        }
     }
-    if first_strong_is_rtl(text) {
-        format!("\u{2067}{text}\u{2069}")
+    // A name's own embedding, override and isolate characters are shown, not obeyed: obeyed, `x\u{202E}gpj.exe` is drawn as
+    // `xexe.jpg` and a program passes for a picture. (Directional marks, which some keyboards type in right-to-left names
+    // and which cannot turn a run around, stay.)
+    let clean: String = if text.chars().any(reorders) { text.chars().map(|c| if reorders(c) { '\u{FFFD}' } else { c }).collect() } else { text.to_owned() };
+    if first_strong_is_rtl(&clean) {
+        format!("\u{2067}{clean}\u{2069}")
     } else {
-        text.to_owned()
+        clean
     }
+}
+
+/// Bidi embedding, override and isolate characters (U+202A–202E, U+2066–2069): they reorder the text that follows them.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn handle_key_down<T: 'static>(
@@ -211,6 +223,22 @@ mod tests {
         assert_eq!(display_text("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
         assert_eq!(display_text("Folder سلام"), "Folder سلام");
         assert_eq!(display_text("123 سلام"), "\u{2067}123 سلام\u{2069}");
+    }
+
+    /// A name cannot turn itself around: its own override / embedding / isolate characters are drawn as � and obey nothing.
+    #[test]
+    fn a_name_cannot_reorder_itself() {
+        assert_eq!(display_text("invoice\u{202E}gpj.exe"), "invoice\u{FFFD}gpj.exe");
+        assert_eq!(display_text("a\u{202B}b\u{202C}.exe"), "a\u{FFFD}b\u{FFFD}.exe");
+        // an isolate that only looks like ours: its inside starts left-to-right, so it is not ours
+        assert_eq!(display_text("\u{2067}gpj.exe\u{2069}"), "\u{FFFD}gpj.exe\u{FFFD}");
+        // a right-to-left name with a planted override is cleaned, then isolated as before
+        assert_eq!(display_text("سلام\u{202E}exe"), "\u{2067}سلام\u{FFFD}exe\u{2069}");
+        // directional marks stay
+        assert_eq!(display_text("a\u{200F}b"), "a\u{200F}b");
+        // applying it twice changes nothing
+        let once = display_text("سلام\u{202E}x");
+        assert_eq!(display_text(&once), once);
     }
 
     #[test]
