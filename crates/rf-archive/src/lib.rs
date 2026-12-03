@@ -131,6 +131,24 @@ thread_local! {
     static MAX_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     /// [`Options::zone`] of the extraction running on this thread, read the same way.
     static ZONE: std::cell::RefCell<Option<std::sync::Arc<str>>> = const { std::cell::RefCell::new(None) };
+    /// The extraction running on this thread writes into a Git work tree: [`sanitize`] refuses `.git` (see [`git_component`]).
+    static INTO_GIT_TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `dir` (or a folder above it) holds a `.git`: the extraction then writes inside a Git work tree. A few metadata calls
+/// per extraction.
+fn inside_git_work_tree(dir: &Path) -> bool {
+    let start = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    start.ancestors().any(|a| fs::symlink_metadata(a.join(".git")).is_ok())
+}
+
+/// A path component that names a repository's own `.git` folder: `.git` in any case and with the trailing dots and spaces Windows
+/// drops, or its 8.3 short name `GIT~1`, `GIT~2`… (git itself refuses both in a tree). Written there, a member would become a hook
+/// that runs at the next git command (an archive in a cloned repository, extracted "here").
+fn git_component(comp: &str) -> bool {
+    let c = comp.trim_end_matches(['.', ' ']);
+    c.eq_ignore_ascii_case(".git")
+        || c.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("git~")) && c.len() > 4 && c[4..].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// [`Options::zone`] of the extraction running on this thread (the writers take it when they are made, on that thread).
@@ -532,6 +550,9 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
         // Win32 strips trailing dots/spaces, so ".. " would resolve to "..".
         if comp.trim_end_matches(['.', ' ']).is_empty() {
             bail!("Güvensiz arşiv girdisi (geçersiz ad): {name}");
+        }
+        if INTO_GIT_TREE.with(|g| g.get()) && git_component(comp) {
+            bail!("Güvensiz arşiv girdisi (Git klasörü): {name}");
         }
         out.push(windows_safe(comp));
     }
@@ -1014,6 +1035,14 @@ pub fn extract_with(
         }
     }
     let _zone = Zone(ZONE.with(|z| z.replace(opts.zone.as_deref().map(std::sync::Arc::from))));
+    // and whether it writes inside a Git work tree (a member may then not name the repository's `.git`)
+    struct GitTree(bool);
+    impl Drop for GitTree {
+        fn drop(&mut self) {
+            INTO_GIT_TREE.with(|g| g.set(self.0));
+        }
+    }
+    let _git = GitTree(INTO_GIT_TREE.with(|g| g.replace(inside_git_work_tree(dest_dir))));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
@@ -2084,6 +2113,45 @@ mod tests {
         }
         // the mark belongs to the extraction: it does not stay behind for the next one on this thread
         assert!(current_zone().is_none());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn git_components_are_recognised() {
+        for yes in [".git", ".GIT", ".git.", ".git ", ".Git. .", "git~1", "GIT~12"] {
+            assert!(git_component(yes), "{yes}");
+        }
+        for no in ["git", ".gitignore", ".github", "x.git", "git~", "git~1a", "mygit~1", ".git2"] {
+            assert!(!git_component(no), "{no}");
+        }
+    }
+
+    /// Into a Git work tree, an archive cannot write the repository's `.git` (or its short name); elsewhere a `.git` in an
+    /// archive (a repository's backup) extracts as before.
+    #[test]
+    fn an_archive_cannot_write_into_the_git_folder_of_the_tree_it_is_extracted_into() {
+        let out = tmp("gitguard");
+        let arch = out.join("fixtures.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.start_file(".git/hooks/post-checkout", o).unwrap();
+            zw.write_all(b"#!/bin/sh\necho pwned\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let repo = out.join("repo");
+        fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
+        let err = extract(&arch, &repo, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("Git"), "{err:#}");
+        assert!(!repo.join(".git").join("hooks").join("post-checkout").exists());
+        // a folder below the work tree is inside it too
+        let below = repo.join("sub");
+        assert!(extract(&arch, &below, &mut |_| {}, &|| false).is_err());
+        assert!(!below.join(".git").exists());
+        // outside any work tree: the backup's .git comes out
+        let plain = out.join("plain");
+        extract(&arch, &plain, &mut |_| {}, &|| false).unwrap();
+        assert!(plain.join(".git").join("hooks").join("post-checkout").exists());
         let _ = fs::remove_dir_all(&out);
     }
 
