@@ -79,6 +79,12 @@ pub struct Preview {
     _task: Option<Task<()>>,
     /// Extension → a Windows preview handler exists (looked up off the UI thread).
     handlers: std::collections::HashMap<String, bool>,
+    /// File on disk → it came from the internet (its mark of the web says zone 3 or 4; `None` while a network file's is being read).
+    zones: std::collections::HashMap<PathBuf, Option<bool>>,
+    /// Files from the internet the user asked to preview with Windows' preview handler anyway (a click on the notice).
+    handler_allowed: std::collections::HashSet<PathBuf>,
+    /// The target whose preview handler waits for that click (set by `wants_handler`).
+    held: Option<PathBuf>,
     /// The pane's scrolling, for its scrollbar (issue 401: a long list of details went under the pane's edge with nothing to show
     /// that there was more).
     scroll: ScrollHandle,
@@ -191,6 +197,9 @@ impl Preview {
             images,
             _task: None,
             handlers: Default::default(),
+            zones: Default::default(),
+            handler_allowed: Default::default(),
+            held: None,
             scroll: ScrollHandle::new(),
             host: None,
             occluded: false,
@@ -357,6 +366,7 @@ impl Preview {
             .gap_3()
             // absolute child = a definite box, so `contain` fits instead of overflowing
             .child(div().flex_1().min_h_0().w_full().relative().overflow_hidden().child(div().absolute().inset_0().child(visual)))
+            .children(self.held_notice(&path, &e, &p, cx))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 h_flex()
@@ -703,6 +713,7 @@ impl Preview {
     /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
     /// everything we don't preview ourselves, when a handler is registered.
     fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
+        self.held = None;
         if e.is_dir() || e.is_cloud_placeholder() || matches!(icons::category(e), Category::Image) || is_text_like(e) {
             return false;
         }
@@ -716,7 +727,7 @@ impl Preview {
         if rf_win::design::is_design_ext(&ext) && !matches!(ext.as_str(), "ai" | "eps" | "epsf") {
             return false;
         }
-        match self.handlers.get(&ext) {
+        let has = match self.handlers.get(&ext) {
             Some(v) => *v,
             None => {
                 self.handlers.insert(ext.clone(), false);
@@ -734,7 +745,91 @@ impl Preview {
                 .detach();
                 false
             }
+        };
+        has && self.handler_gate(path, cx)
+    }
+
+    /// Whether a Windows preview handler may load `path` now. A file from the internet (mark of the web, zone 3 or 4) waits for a
+    /// click: a preview handler is a parser of the file (Office, PDF, a third-party one), the very thing a booby-trapped download
+    /// is made for, and some reach out to the network while they draw (an Office document's remote template signs in to that
+    /// host with the user's NTLM hash). Explorer holds such files back in its preview pane the same way. Everything else is
+    /// previewed as before; an item inside an archive is judged by its extracted copy, which carries the archive's mark.
+    fn handler_gate(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(file) = self.real_of(path) else { return false };
+        if self.handler_allowed.contains(&file) {
+            return true;
         }
+        match self.zones.get(&file) {
+            Some(Some(false)) => true,
+            Some(Some(true)) => {
+                self.held = Some(path.to_path_buf());
+                false
+            }
+            // (being read: nothing loads meanwhile, and no notice flickers up for a file that turns out to be local)
+            Some(None) => false,
+            None => {
+                if self.zones.len() > 1024 {
+                    self.zones.clear();
+                }
+                // on a local drive the mark is read at once (one small stream: no picture-then-preview flash); over the network off
+                // the UI thread
+                if !rf_win::localized::is_network(&file) {
+                    let blocked = rf_win::fileinfo::zone_blocked(&file);
+                    self.zones.insert(file, Some(blocked));
+                    if blocked {
+                        self.held = Some(path.to_path_buf());
+                    }
+                    return !blocked;
+                }
+                self.zones.insert(file.clone(), None);
+                let f = file.clone();
+                let task = cx.background_spawn(async move { rf_win::fileinfo::zone_blocked(&f) });
+                cx.spawn(async move |this, cx| {
+                    let blocked = task.await;
+                    let _ = this.update(cx, |pv, cx| {
+                        pv.zones.insert(file, Some(blocked));
+                        cx.notify();
+                    });
+                })
+                .detach();
+                false
+            }
+        }
+    }
+
+    /// The notice under a held-back preview (see `handler_gate`): one click shows it with the preview handler. Not for audio and
+    /// video: those play in rustyfiles' own player instead.
+    fn held_notice(&self, path: &Path, e: &Entry, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.held.as_deref() != Some(path) || self.playable(path, e) {
+            return None;
+        }
+        let file = self.real_of(path)?;
+        let hover = p.hover;
+        Some(
+            h_flex()
+                .id("preview-held")
+                .w_full()
+                .flex_shrink_0()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.tile_bg)
+                .border_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text_secondary)
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .child(Icon::new(L::ShieldAlert).size(px(16.)).flex_shrink_0())
+                .child(div().min_w_0().child(t!("İnternetten indirilen dosya: önizlemek için tıklayın")))
+                .on_click(cx.listener(move |pv, _, _, cx| {
+                    pv.handler_allowed.insert(file.clone());
+                    pv.held = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 
     /// Shows / moves the hosted preview over `bounds` (window coordinates).
@@ -1182,8 +1277,10 @@ impl Render for Preview {
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
         let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        let held = self.held_notice(&path, &e, &p, cx);
         col = col
             .when(!text_only, |c| c.child(visual_box))
+            .children(held)
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
                 div()

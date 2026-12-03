@@ -2507,5 +2507,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Yerel diskler", "Local disks"),
     ("Çıkarılabilir sürücüler", "Removable drives"),
     ("Ağ sürücüleri", "Network drives"),
+    ("İnternetten indirilen dosya: önizlemek için tıklayın", "Downloaded from the internet: click to preview"),
     ("Bu bağlantı bir web adresi değil; önizlemeden açılmaz. Gerekiyorsa kopyalayıp kendiniz açın.", "This link is not a web address and is not opened from a preview. Copy it and open it yourself if you need to."),
 ];

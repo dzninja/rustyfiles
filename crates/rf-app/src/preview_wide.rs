@@ -117,6 +117,7 @@ impl Preview {
             .h_full()
             .gap_2()
             .child(visual)
+            .children(self.held_notice(&path, &e, &p, cx))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)));
 
         // ---- the name and the properties in columns
