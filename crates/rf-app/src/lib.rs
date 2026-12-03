@@ -598,6 +598,8 @@ pub fn main() {
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_win::ownfolder`). Before everything else, so that every child inherits the way out.
     rf_win::ownfolder::leave();
+    // and whatever the working directory is, no DLL is loaded from it by a bare name
+    rf_win::ownfolder::no_dlls_from_working_dir();
     // `--open-with-folder <file> <property> <1|0>`: a file opened in a packaged app with its folder, from a process that ends at once
     // (see rf_win::neighbours::launch)
     if std::env::args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {

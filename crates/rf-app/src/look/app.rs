@@ -167,8 +167,9 @@ fn handle(msg: Msg, cx: &mut App) {
 
 /// directlook.exe
 pub fn main() {
-    // (not in the installation folder: see `rf_win::ownfolder`)
+    // (not in the installation folder: see `rf_win::ownfolder`; and no DLL from the working directory)
     rf_win::ownfolder::leave();
+    rf_win::ownfolder::no_dlls_from_working_dir();
     crate::install_panic_log();
     rf_win::shell::suppress_critical_error_dialogs();
     rf_win::thumbs::keep_gdiplus_alive();

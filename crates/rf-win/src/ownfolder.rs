@@ -68,6 +68,15 @@ pub fn leave() -> Option<PathBuf> {
     std::env::set_current_dir(&to).ok().map(|()| to)
 }
 
+/// Takes the working directory out of the folders `LoadLibrary` searches by bare name (`SetDllDirectoryW("")`). A working
+/// directory may be any folder (a terminal's `rustyfiles .`, a folder a program opens us in): a DLL planted there must not be
+/// what a bare-name load finds where System32 lacks it (`mfplat.dll` on Windows N without the Media Feature Pack, a shell
+/// extension's own dependency). The program's own folder and System32 are searched as before.
+pub fn no_dlls_from_working_dir() {
+    // SAFETY: plain Win32 call with a static empty string
+    let _ = unsafe { windows::Win32::System::LibraryLoader::SetDllDirectoryW(windows::core::w!("")) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
