@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_UNLIMITED_INSTANCES, PeekNamedPipe};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{HRESULT, PCWSTR};
 
@@ -403,18 +403,19 @@ pub fn serve_with(app: &str, gate: &'static Gate, on_message: impl Fn(String, Ac
         .name("rf-handover-pipe".into())
         .spawn(move || {
             let w = wide(&pipe_name);
+            let attrs = crate::single_instance::private_pipe_attrs();
             let mut refused = 0u32;
             loop {
                 let pipe = unsafe {
                     CreateNamedPipeW(
                         PCWSTR(w.as_ptr()),
                         PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        crate::single_instance::PIPE_MODE,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         64 * 1024,
                         0,
-                        None,
+                        attrs.as_ref().map(|a| a as *const windows::Win32::Security::SECURITY_ATTRIBUTES),
                     )
                 };
                 if pipe.is_invalid() {
@@ -1088,6 +1089,7 @@ mod tests {
         let r2 = ready.clone();
         std::thread::spawn(move || unsafe {
             use windows::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+            use windows::Win32::System::Pipes::{PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
             let p = CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, None);
             r2.wait();
             let _ = ConnectNamedPipe(p, None);

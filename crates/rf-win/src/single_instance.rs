@@ -5,9 +5,11 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_B
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::PCWSTR;
@@ -38,6 +40,26 @@ pub fn session_id() -> u32 {
 }
 
 /// (kilit adı, boru adı) bir uygulama için: rustyfiles ve DirectLook ayrı örnek gruplarıdır.
+/// The mode of our instance pipes: byte stream, blocking, and NEVER reachable from another computer. Without
+/// `PIPE_REJECT_REMOTE_CLIENTS` a named pipe is also served over SMB (`\\pc\pipe\name`), so a machine on the network holding
+/// the user's credentials could steer this one: open folders, make DirectLook parse a file of its choosing.
+pub(crate) const PIPE_MODE: NAMED_PIPE_MODE = NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0);
+
+/// The security attributes of our instance pipes: the user (by SID), SYSTEM and administrators, nobody else (the default
+/// descriptor also lets Everyone and anonymous logons read). Made once and kept for the life of the process; `None` when the
+/// user's SID cannot be read, and the pipe then keeps the default descriptor rather than not being served at all.
+pub(crate) fn private_pipe_attrs() -> Option<SECURITY_ATTRIBUTES> {
+    static SD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let sd = (*SD.get_or_init(|| {
+        let sid = crate::dock::startuser::current_sid()?;
+        let text = wide(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.ok()?;
+        Some(sd.0 as usize)
+    }))?;
+    Some(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd as *mut _, bInheritHandle: false.into() })
+}
+
 pub(crate) fn names_for(app: &str) -> (String, String) {
     names_in_session(app, session_id())
 }
@@ -234,7 +256,10 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
         .name("rf-instance-pipe".into())
         .spawn(move || {
             let w = wide(&pipe_name);
-            let make = || unsafe { CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, None) };
+            let attrs = private_pipe_attrs();
+            let make = || unsafe {
+                CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_MODE, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, attrs.as_ref().map(|a| a as *const SECURITY_ATTRIBUTES))
+            };
             let mut listening = make();
             loop {
                 let pipe = listening;
