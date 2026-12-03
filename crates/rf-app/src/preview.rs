@@ -28,6 +28,26 @@ fn pane_picture_px(device_px: f32) -> u32 {
     STEPS.into_iter().find(|&s| s as f32 >= device_px).unwrap_or(2048)
 }
 
+/// Whether the link `path` (a symbolic link or junction, followed through at most 8 links) ends on this computer: a drive-letter
+/// path on a drive that is not a network drive, or a volume. A symbolic link to `\\host\share` (git and 7-Zip can make one)
+/// is then not walked merely because it was selected: the walk would sign in to that host over SMB with the user's NTLM hash.
+/// Reads the links' own data only: no I/O reaches the target.
+fn link_stays_local(path: &std::path::Path) -> bool {
+    let mut p = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(t) = std::fs::read_link(&p) else { return true };
+        let t = if t.is_relative() { p.parent().map_or(t.clone(), |d| d.join(&t)) } else { t };
+        let s = t.to_string_lossy();
+        let rest = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let drive = matches!(rest.as_bytes(), [l, b':', b'\\' | b'/', ..] if l.is_ascii_alphabetic());
+        if !(drive && !rf_win::localized::is_network(std::path::Path::new(rest)) || rest.starts_with("Volume{")) {
+            return false;
+        }
+        p = t;
+    }
+    false
+}
+
 #[cfg(test)]
 mod pane_picture_tests {
     use super::{PREVIEW_PX, pane_picture_px};
@@ -877,8 +897,8 @@ impl Preview {
         self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.folder_size = None;
         if let Some((path, e)) = &self.target {
-            // a folder inside an archive has no size on disk to walk
-            if e.is_dir() && !crate::archive_view::is_browsable_path(path) {
+            // a folder inside an archive has no size on disk to walk; a link to another computer is not walked on a selection
+            if e.is_dir() && !crate::archive_view::is_browsable_path(path) && (!(e.link || e.is_symlink()) || link_stays_local(path)) {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.size_cancel = cancel.clone();
                 let p = path.clone();
