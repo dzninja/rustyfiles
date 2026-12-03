@@ -133,7 +133,11 @@ fn remove(id: String, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// (the source link comes with the downloaded add-on list: only a web address is opened)
 fn open_url(url: String) {
+    if crate::safe_link::kind(&url) != crate::safe_link::LinkKind::Web {
+        return;
+    }
     std::thread::spawn(move || {
         let _ = rf_win::shell::open(std::path::Path::new(&url));
     });

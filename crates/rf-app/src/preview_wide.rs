@@ -177,7 +177,7 @@ impl Preview {
                     .border_color(p.border)
                     .text_xs()
                     .when(!md, |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(text.clone()))
-                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone())))
+                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).on_link_click(crate::safe_link::in_app)))
                     .into_any_element(),
             )
         } else {

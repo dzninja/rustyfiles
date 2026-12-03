@@ -78,6 +78,7 @@ mod transfer_view;
 mod tags;
 mod undo;
 mod preview;
+mod safe_link;
 mod preview_trace;
 mod program_launch;
 mod properties_view;
