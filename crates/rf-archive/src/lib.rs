@@ -120,11 +120,35 @@ pub struct Options {
     /// extraction with an error, whatever the header claimed (a private security report: a small crafted archive selected for the
     /// preview could fill the temp folder). `None`: no limit (an extraction the user asked for, with its progress and its Cancel).
     pub max_bytes: Option<u64>,
+    /// Extraction only: the `Zone.Identifier` text (the "mark of the web") every file written gets, the moment it is created.
+    /// A member of a downloaded archive then stays "from the Internet" for SmartScreen, Office's Protected View and the
+    /// preview, as Windows' own ZIP folders do. `None`: no mark (the archive itself carries none).
+    pub zone: Option<String>,
 }
 
 thread_local! {
     /// [`Options::max_bytes`] of the extraction running on this thread (the writers read it where the options do not reach).
     static MAX_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// [`Options::zone`] of the extraction running on this thread, read the same way.
+    static ZONE: std::cell::RefCell<Option<std::sync::Arc<str>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`Options::zone`] of the extraction running on this thread (the writers take it when they are made, on that thread).
+pub(crate) fn current_zone() -> Option<std::sync::Arc<str>> {
+    ZONE.with(|z| z.borrow().clone())
+}
+
+/// Gives a file just created by an extraction the archive's mark of the web ([`Options::zone`]). A volume without named streams
+/// (FAT32, exFAT) cannot carry it, as with Windows' own extraction: the file is kept unmarked.
+pub(crate) fn mark_zone(target: &Path, zone: Option<&str>) {
+    #[cfg(windows)]
+    if let Some(text) = zone {
+        let mut stream = target.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = fs::write(PathBuf::from(stream), text.as_bytes());
+    }
+    #[cfg(not(windows))]
+    let _ = (target, zone);
 }
 
 /// The error an extraction stops with when it writes more than [`Options::max_bytes`].
@@ -811,6 +835,8 @@ struct Extractor<'a> {
     /// [`Options::max_bytes`], and what the finished members wrote.
     max: u64,
     written_all: u64,
+    /// [`Options::zone`]: put on every file as it is created.
+    zone: Option<std::sync::Arc<str>>,
 }
 
 impl<'a> Extractor<'a> {
@@ -835,6 +861,7 @@ impl<'a> Extractor<'a> {
             only: Only::default(),
             max: MAX_BYTES.with(|m| m.get()),
             written_all: 0,
+            zone: current_zone(),
         }
     }
 
@@ -897,6 +924,8 @@ impl<'a> Extractor<'a> {
         if target != wanted {
             self.stats.renamed += 1;
         }
+        // marked before a byte is written: there is no moment in which the file is there without its mark
+        mark_zone(&target, self.zone.as_deref());
         self.emit(display, true);
         let res = (|| -> Result<u64> {
             let mut w = BufWriter::with_capacity(CHUNK, &mut file);
@@ -977,6 +1006,14 @@ pub fn extract_with(
         }
     }
     let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))));
+    // the mark of the web for this extraction's writers, put back the same way
+    struct Zone(Option<std::sync::Arc<str>>);
+    impl Drop for Zone {
+        fn drop(&mut self) {
+            ZONE.with(|z| *z.borrow_mut() = self.0.take());
+        }
+    }
+    let _zone = Zone(ZONE.with(|z| z.replace(opts.zone.as_deref().map(std::sync::Arc::from))));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
@@ -2014,6 +2051,39 @@ mod tests {
         let free = out.join("free");
         extract_with(&arch, &free, &Options::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::metadata(free.join("big.bin")).unwrap().len(), 4 << 20);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Every member written gets the mark of the web the options carry, whichever writer wrote it (our ZIP decoder, the plain
+    /// one through a 7z/tar path, the pool for small tar members); without one nothing is marked.
+    #[cfg(windows)]
+    #[test]
+    fn extracted_members_carry_the_mark_of_the_web() {
+        let out = tmp("motw");
+        let src = out.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("setup.exe"), b"MZ").unwrap();
+        fs::write(src.join("sub").join("doc.docm"), vec![7u8; 300_000]).unwrap();
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\dl\\a.zip\r\n";
+        let stream = |p: &Path| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(":Zone.Identifier");
+            fs::read_to_string(PathBuf::from(s)).ok()
+        };
+        for (name, format) in [("a.zip", Format::Zip), ("a.tar", Format::Tar), ("a.7z", Format::SevenZ)] {
+            let arch = out.join(name);
+            compress(&[src.clone()], &arch, format, 5, &mut |_| {}, &|| false).unwrap();
+            let marked = out.join(format!("marked-{name}"));
+            let opts = Options { zone: Some(zone.into()), ..Default::default() };
+            extract_with(&arch, &marked, &opts, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(stream(&marked.join("src").join("setup.exe")).as_deref(), Some(zone), "{name}");
+            assert_eq!(stream(&marked.join("src").join("sub").join("doc.docm")).as_deref(), Some(zone), "{name}");
+            let plain = out.join(format!("plain-{name}"));
+            extract_with(&arch, &plain, &Options::default(), &mut |_| {}, &|| false).unwrap();
+            assert_eq!(stream(&plain.join("src").join("setup.exe")), None, "{name}");
+        }
+        // the mark belongs to the extraction: it does not stay behind for the next one on this thread
+        assert!(current_zone().is_none());
         let _ = fs::remove_dir_all(&out);
     }
 

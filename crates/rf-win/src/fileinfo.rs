@@ -98,15 +98,36 @@ fn zone_stream(path: &Path) -> std::ffi::OsString {
 /// Whether Windows treats the file as downloaded (its Zone.Identifier stream names the Internet
 /// or Restricted zone): Explorer's "This file came from another computer… Unblock".
 pub fn zone_blocked(path: &Path) -> bool {
-    std::fs::read(zone_stream(path)).is_ok_and(|b| {
-        // usually ANSI, sometimes UTF-16 (written by other tools)
-        let text = if b.starts_with(&[0xff, 0xfe]) {
-            String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
-        } else {
-            String::from_utf8_lossy(&b).into_owned()
-        };
-        text.lines().any(|l| l.trim().strip_prefix("ZoneId=").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|z| z >= 3))
-    })
+    zone_id(path).is_some_and(|z| z >= 3)
+}
+
+/// The `ZoneId` of the file's Zone.Identifier stream (3 Internet, 4 Restricted, …); `None` without one. One small read of a
+/// named stream: cheap enough to ask per selected file.
+pub fn zone_id(path: &Path) -> Option<u32> {
+    let b = std::fs::read(zone_stream(path)).ok()?;
+    parse_zone_id(&b)
+}
+
+fn parse_zone_id(b: &[u8]) -> Option<u32> {
+    // usually ANSI, sometimes UTF-16 (written by other tools)
+    let text = if b.starts_with(&[0xff, 0xfe]) {
+        String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(b).into_owned()
+    };
+    text.lines().find_map(|l| l.trim().strip_prefix("ZoneId=").and_then(|v| v.trim().parse::<u32>().ok()))
+}
+
+/// The Zone.Identifier text the members extracted from `archive` get (`rf_archive::Options::zone`), as Windows' ZIP folders
+/// write it: the archive's own zone, and the archive as where they came from. `None` when the archive is not from the Internet
+/// or Restricted zone: its members then stay unmarked, as the archive is.
+pub fn members_zone(archive: &Path) -> Option<String> {
+    zone_id(archive).filter(|z| *z >= 3).map(|z| members_zone_text(z, archive))
+}
+
+fn members_zone_text(zone: u32, archive: &Path) -> String {
+    let from: String = archive.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\nReferrerUrl={from}\r\n")
 }
 
 /// The named data streams of a file or folder (NTFS alternate data streams): (name, bytes).
@@ -318,6 +339,34 @@ mod tests {
     #[test]
     fn named_streams_are_listed() {
         assert_eq!(super::stream_name(":Zone.Identifier:$DATA"), Some("Zone.Identifier"));
+    }
+
+    #[test]
+    fn zone_ids_are_read_from_ansi_and_utf16() {
+        assert_eq!(super::parse_zone_id(b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://x\r\n"), Some(3));
+        assert_eq!(super::parse_zone_id(b"[ZoneTransfer]\r\nZoneId=4\r\n"), Some(4));
+        assert_eq!(super::parse_zone_id(b"[ZoneTransfer]\r\n"), None);
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("ZoneId=3\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(super::parse_zone_id(&utf16), Some(3));
+    }
+
+    /// What an extracted member gets: the archive's zone, the archive as its referrer, no control characters.
+    #[test]
+    fn members_carry_the_archive_zone() {
+        let t = super::members_zone_text(3, std::path::Path::new("C:\\Users\\me\\Downloads\\a\u{7}.zip"));
+        assert_eq!(t, "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=C:\\Users\\me\\Downloads\\a.zip\r\n");
+    }
+
+    #[test]
+    fn members_of_a_downloaded_archive_are_marked_and_others_not() {
+        let dir = std::env::temp_dir().join(format!("rf-motw-members-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("got.zip");
+        std::fs::write(&a, b"PK").unwrap();
+        assert_eq!(super::members_zone(&a), None);
+        super::mark_downloaded(&a, "https://example.test/got.zip").unwrap();
+        assert!(super::members_zone(&a).is_some_and(|t| t.contains("ZoneId=3")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

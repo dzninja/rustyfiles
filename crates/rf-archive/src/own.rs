@@ -87,6 +87,8 @@ struct Shared<'a> {
     current: Mutex<String>,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
+    /// `Options::zone`: the mark of the web each file gets as it is created.
+    zone: Option<std::sync::Arc<str>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -222,6 +224,8 @@ impl rarchive::Sink for DiskSink<'_> {
         if target != wanted {
             self.sh.stats.lock().unwrap().renamed += 1;
         }
+        // marked before a byte is written
+        super::mark_zone(&target, self.sh.zone.as_deref());
         *self.sh.current.lock().unwrap() = name;
         self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, mtime: mtime(e), written: 0 });
         Ok(true)
@@ -303,6 +307,7 @@ pub(crate) fn extract(
         stats: Mutex::new(ExtractStats::default()),
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
+        zone: crate::current_zone(),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

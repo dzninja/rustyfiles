@@ -90,7 +90,13 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    rf_archive::Options { password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()), ..Default::default() }
+    rf_archive::Options {
+        password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()),
+        // members of a downloaded archive keep its mark of the web, whether extracted, opened, dragged out or previewed (an
+        // unmarked setup.exe from a downloaded ZIP would run without SmartScreen's question, a .docm without Protected View)
+        zone: rf_win::fileinfo::members_zone(archive),
+        ..Default::default()
+    }
 }
 
 /// Prefix of a listing error that asks for the archive's password.
